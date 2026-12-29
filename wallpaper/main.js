@@ -127,6 +127,7 @@
     drift: 40,           // 色光团漂移速度 0..100
     softness: 100,       // 色光团扩散 60..160
     grain: 12,           // 颗粒 0..100
+    grainmotion: true,   // 动态颗粒（false 时静态颗粒，更省电）
     vignette: 22,        // 暗角 0..100
     brightness: 100,     // 亮度 50..150
     saturation: 100,     // 饱和度 0..150
@@ -228,7 +229,7 @@
         col  += uCol[i] * w;
         wsum += w;
       }
-      col /= wsum;
+      col /= max(wsum, 1e-6);
 
       // 饱和度 / 亮度（线性光空间里做）
       float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -363,19 +364,17 @@
     const target = state.timemode === 'manual' ? state.manualhour : autoHour(nowMs);
     let delta = ((target - shownHour + 36) % 24) - 12;
     shownHour = wrap24(shownHour + delta * (1 - Math.exp(-dt * 3.5)));
+    lastDelta = Math.abs(delta);
 
     // ---- 漂移 ----
     const driftFactor = state.drift / 40;
     driftTime += dt * driftFactor;
 
     if (!gl || !U) {
-      // CSS 兜底：低频更新一次背景渐变
-      if (ts - (draw._lastCss || 0) > 900 || !draw._lastCss) {
-        draw._lastCss = ts;
-        const p = paletteAt(shownHour, cssPal);
-        const css = (i) => `rgb(${srgbByte(p[i * 3])},${srgbByte(p[i * 3 + 1])},${srgbByte(p[i * 3 + 2])})`;
-        body.style.background = `linear-gradient(160deg, ${css(3)} 0%, ${css(2)} 42%, ${css(0)} 100%)`;
-      }
+      // CSS 兜底：由 setInterval 低频驱动
+      const p = paletteAt(shownHour, cssPal);
+      const css = (i) => `rgb(${srgbByte(p[i * 3])},${srgbByte(p[i * 3 + 1])},${srgbByte(p[i * 3 + 2])})`;
+      body.style.background = `linear-gradient(160deg, ${css(3)} 0%, ${css(2)} 42%, ${css(0)} 100%)`;
       return;
     }
 
@@ -408,34 +407,59 @@
     gl.uniform1f(U.uGrain, (state.grain / 100) * 0.25);
 
     // 颗粒每 2 帧换一次种子：与帧率无关的均匀节拍（12fps 下 6Hz）；
-    // 取模防止长时间运行后种子数值过大、float32 精度退化
-    const seedIdx = Math.floor(grainTick / 2) % 240;
-    grainTick++;
-    gl.uniform1f(U.uSeed, seedIdx * 17.13);
+    // 取模防止长时间运行后种子数值过大、float32 精度退化；
+    // 关闭动态颗粒或颗粒强度为 0 时固定种子，保持静止抖动并允许降帧省电。
+    if (state.grainmotion && state.grain > 0) {
+      const seedIdx = Math.floor(grainTick / 2) % 240;
+      grainTick++;
+      gl.uniform1f(U.uSeed, seedIdx * 17.13);
+    } else {
+      gl.uniform1f(U.uSeed, 0.0);
+    }
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  // 画面变化是分钟级的，只有颗粒每秒变 7 次，12fps 足够；WE 的 FPS 限制更小时跟随它
+  // 画面变化是分钟级的，只有颗粒每秒变 6 次，12fps 足够；WE 的 FPS 限制更小时跟随它
   const MAX_FPS = 12;
   let weFps = 0;
   let lastDraw = 0;
+  let lastDelta = 1;
   let rafId = 0;
+  let cssTimer = 0;
+  let contextLost = false;
+  let wakeAtNext = false;
+
+  function wakeRender() {
+    wakeAtNext = true;
+    lastDraw = 0;
+  }
 
   function frameIntervalMs() {
+    const isStatic = (!state.grainmotion || state.grain <= 0) && state.drift <= 0 && lastDelta < 0.0005;
+    if (isStatic && !wakeAtNext) return 1000;
     const cap = weFps > 0 ? Math.min(weFps, MAX_FPS) : MAX_FPS;
     return 1000 / Math.max(1, cap);
   }
 
   function loop(ts) {
     rafId = requestAnimationFrame(loop);
-    if (ts - lastDraw < frameIntervalMs() - 0.5) return;
+    if (contextLost) return;
+    if (!wakeAtNext && ts - lastDraw < frameIntervalMs() - 0.5) return;
+    wakeAtNext = false;
     lastDraw = ts;
     draw(ts);
   }
 
   function startLoop() {
-    if (rafId || paused || document.hidden) return;
+    if (paused || document.hidden || contextLost) return;
+    if (!gl || !U) {
+      if (cssTimer) return;
+      draw(performance.now());
+      cssTimer = setInterval(() => draw(performance.now()), 1000);
+      return;
+    }
+    if (rafId) return;
     lastTs = performance.now();
     lastDraw = 0;
     rafId = requestAnimationFrame(loop);
@@ -444,6 +468,8 @@
   function stopLoop() {
     if (rafId) cancelAnimationFrame(rafId);
     rafId = 0;
+    if (cssTimer) clearInterval(cssTimer);
+    cssTimer = 0;
   }
 
   /* ------------------------------------------------------------------ *
@@ -475,11 +501,27 @@
         state[c.key] = Number(input.value);
         out.textContent = c.fmt(state[c.key]);
         syncChips();
+        wakeRender();
       });
       inputs[c.key] = { input, out };
       row.append(name, input, out);
       rowsEl.appendChild(row);
     }
+    // 动态颗粒开关
+    const gmRow = document.createElement('label');
+    gmRow.className = 'row-toggle';
+    const gmName = document.createElement('span');
+    gmName.textContent = '动态颗粒';
+    const gmInput = document.createElement('input');
+    gmInput.type = 'checkbox';
+    gmInput.checked = !!state.grainmotion;
+    gmInput.addEventListener('change', () => {
+      state.grainmotion = gmInput.checked;
+      wakeRender();
+    });
+    inputs.grainmotion = { input: gmInput };
+    gmRow.append(gmName, gmInput);
+    rowsEl.appendChild(gmRow);
     // 时段快捷
     for (const chip of CHIPS) {
       const b = document.createElement('button');
@@ -494,6 +536,7 @@
         }
         syncPanel();
         syncChips();
+        wakeRender();
       });
       chip._el = b;
       chipsEl.appendChild(b);
@@ -511,6 +554,9 @@
       if (!el) continue;
       el.input.value = state[c.key];
       el.out.textContent = c.fmt(state[c.key]);
+    }
+    if (inputs.grainmotion) {
+      inputs.grainmotion.input.checked = !!state.grainmotion;
     }
   }
 
@@ -531,6 +577,15 @@
       if (v === 'auto' || v === 'manual') state.timemode = v;
       return;
     }
+    if (key === 'grainmotion') {
+      if (typeof raw === 'boolean') state.grainmotion = raw;
+      else {
+        const s = String(raw).toLowerCase();
+        if (s === '1' || s === 'true') state.grainmotion = true;
+        else if (s === '0' || s === 'false') state.grainmotion = false;
+      }
+      return;
+    }
     const n = Number(raw);
     if (!Number.isFinite(n)) return;
     const c = CONTROLS.find((x) => x.key === key);
@@ -541,7 +596,7 @@
   function enterWeMode() {
     if (weMode) return;
     weMode = true;
-    body.classList.add('hide-panel');
+    body.classList.add('we-mode', 'hide-panel');
   }
 
   window.wallpaperPropertyListener = {
@@ -557,6 +612,8 @@
         if (state.timemode === 'manual') shownHour = state.manualhour;
       }
       syncPanel();
+      syncChips();
+      wakeRender();
     },
     applyGeneralProperties(props) {
       enterWeMode();
@@ -571,15 +628,19 @@
     },
   };
 
-  /* ---- URL 参数（便于截图/预览：?t=6.6&panel=0&grain=40） ---- */
+  /* ---- URL 参数（便于截图/预览：?t=6.6&panel=0&grain=40&grainmotion=0） ---- */
   function readQuery() {
     const q = new URLSearchParams(location.search);
     for (const c of CONTROLS) {
       if (q.has(c.key)) applyProp(c.key, q.get(c.key));
     }
+    if (q.has('grainmotion')) applyProp('grainmotion', q.get('grainmotion'));
     if (q.has('t')) {
-      state.timemode = 'manual';
-      state.manualhour = wrap24(Number(q.get('t')));
+      const tVal = Number(q.get('t'));
+      if (Number.isFinite(tVal)) {
+        state.timemode = 'manual';
+        state.manualhour = wrap24(tVal);
+      }
     }
     if (q.has('timemode')) applyProp('timemode', q.get('timemode'));
     if (q.get('panel') === '0' && panel) panel.style.display = 'none';
@@ -594,6 +655,27 @@
     buildPanel();
     syncPanel();
     syncChips();
+
+    const qPanelHidden = new URLSearchParams(location.search).get('panel') === '0';
+    if (!weMode && !qPanelHidden && !stillMode) {
+      setTimeout(() => {
+        if (!weMode) body.classList.remove('hide-panel');
+      }, 250);
+    }
+
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      contextLost = true;
+      stopLoop();
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      contextLost = false;
+      if (initGL()) {
+        resize();
+        wakeRender();
+        startLoop();
+      }
+    });
 
     if (initGL()) {
       resize();

@@ -4,6 +4,12 @@
 
 Wallpaper Engine 只画桌面壁纸，Windows 的任务栏是系统自己画的，两者互不相通——这个工具负责在两者之间接线：按真实时间算出当前时刻的目标强调色，写进 Windows 的强调色注册表，然后广播刷新，任务栏立刻跟着变色。
 
+## 环境要求
+
+- Windows 10 / 11
+- Python 3.8+（单文件，仅依赖标准库）
+- Wallpaper Engine（自动通过注册表与 Steam `libraryfolders.vdf` 探测 `config.json` 路径，也支持 `--we-config` 手动指定）
+
 ## 它怎么算
 
 强调色按真实时间在 10 个关键帧之间做 OKLab 插值（和壁纸同一套小时表），颜色是照着壁纸当天的氛围手挑的：
@@ -21,33 +27,35 @@ Wallpaper Engine 只画桌面壁纸，Windows 的任务栏是系统自己画的�
 | 20:36 | `#5a4f83` | 入夜紫 |
 | 24:00 | `#2c3c5c` | 回到深夜 |
 
-这些颜色都是偏低饱和的，和壁纸的冷灰调一致，且都控制在白字可读的对比度范围内（对白字对比 4.1–12.6），任务栏图标不会看不清。
+这些颜色都是偏低饱和的，和壁纸的冷灰调一致，且都控制在白字可读的对比度范围内（对白字对比 4.1–12.6），任务栏图标不会看不清。`AccentPalette` 按 Windows 规范生成 8 阶 RGBA 色板（Light3/2/1 → Base → Dark1/2/3 → 辅助色）。
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `accent_sync.py` | 主程序（单文件，无依赖） |
-| `accent_original.json` | 安装时备份的原始强调色（卸载时用它还原） |
-| `accent_state.json` | 运行状态：上次同步的时刻、颜色、进程号 |
+| `accent_sync.py` | 主程序（单文件，无第三方依赖） |
+| `accent_original.json` | 安装时备份的原始强调色（含 DWM 与 Explorer\\Accent，卸载时用它完整还原；兼容旧版 4 键备份） |
+| `accent_state.json` | 运行状态：上次同步的时刻、颜色、进程号（原子写入） |
 
 ## 安装 / 使用
 
 ```
-py outputs/mistfield-accent/accent_sync.py --install     # 备份当前强调色 + 写开机启动项 + 立即启动
-py outputs/mistfield-accent/accent_sync.py --status      # 查看当前强调色 / 是否在同步 / 启动项
-py outputs/mistfield-accent/accent_sync.py --once       # 按当前时间手动应用一次
-py outputs/mistfield-accent/accent_sync.py --once --hour 6.6   # 预览某时刻的颜色，不影响常驻
-py outputs/mistfield-accent/accent_sync.py --uninstall   # 停掉常驻 + 恢复最初备份的强调色 + 删启动项
+py accent-sync/accent_sync.py --install            # 备份当前强调色 + 写开机启动项 + 立即启动
+py accent-sync/accent_sync.py --status             # 查看当前强调色 / 进程存活 / 启动项
+py accent-sync/accent_sync.py --once               # 按当前时间手动应用一次
+py accent-sync/accent_sync.py --once --hour 6.6    # 预览某时刻的颜色，不影响常驻
+py accent-sync/accent_sync.py --uninstall          # 停掉常驻 + 恢复最初备份的强调色 + 删启动项
 ```
+
+若 Wallpaper Engine 装在自定义位置且自动探测未命中，可追加 `--we-config "路径\config.json"`。
 
 装好后会写进 `HKCU\...\Run` 的启动项（`MistfieldAccentSync`），开机自动启动常驻，每 20 秒检查一次；颜色只在与上次不同时写入，且两次写入之间至少隔 25 秒，不会刷注册表。
 
 ## 它什么时候才动手
 
-- **只在 Mistfield 是当前壁纸时才改色**：每次检查会读 Wallpaper Engine 的 `config.json`，确认任一显示器当前选中的壁纸里含 `mistfield`。你手动换成别的壁纸（或壁纸被停用），它就什么都不做，不会把你手动设的强调色顶掉。
+- **只在 Mistfield 是当前壁纸时才改色**：每次检查会读 Wallpaper Engine 的 `config.json`，仅检查各显示器当前的 `selectedwallpapers`（以及播放列表当前项）是否含 `mistfield`，不扫历史记录 `wallpaperconfigrecent` 或 `wproperties`。你手动换成别的壁纸，它就什么都不做，不会把你手动设的强调色顶掉。
 - **壁纸要手动指定时刻时不跟随**：同步脚本只看真实时间，和壁纸「跟随系统时间」的默认模式一致。如果你把壁纸切到「手动时间」，强调色不会跟着那个手动时刻走（这个脚本不读 WE 的手动设置）。
-- **常驻进程退出时自动还原**：`--uninstall` 或进程被杀时，会用 `accent_original.json` 把你原来的强调色恢复回去，不会把你的系统强调色留在某个变色状态。
+- **常驻进程退出时自动还原**：`--uninstall` 或正常退出时，会用 `accent_original.json` 同时恢复 `DWM` 和 `Explorer\Accent` 下的强调色键值，不会把你的系统强调色留在某个变色状态。
 
 ## 改色板
 

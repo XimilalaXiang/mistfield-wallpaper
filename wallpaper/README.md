@@ -7,54 +7,57 @@
 - 5 团色光在全屏着色器里用指数权重混合成一片柔和的 mesh gradient。
 - 色板按真实时钟在 10 个关键帧之间插值（OKLab 空间，不发灰、不脏），关键帧附近用 smoothstep 多停留一会。
 - 每团色光以 60–113 秒的周期缓慢漂移、呼吸，肉眼几乎察觉不到，但隔一段时间看已经变了样子。
-- 极细的颗粒（三角分布噪声，同时起到 dithering 作用，防止大面积渐变出现色带；颗粒设为 0 时仍保留 ±1/255 的不可见抖动）。
+- 极细的颗粒（三角分布噪声，同时起到 dithering 作用，防止大面积渐变出现色带；颗粒设为 0 时仍保留 ±1/255 的不可见抖动），并支持切换静态/动态颗粒以进一步省电。
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
 | `project.json` | WE 项目定义与属性面板 |
-| `index.html` | 页面骨架 + 开发面板 |
+| `index.html` | 页面骨架 + 开发面板（默认隐藏，避免 WE 启动闪现） |
 | `style.css` | 开发面板样式 |
-| `main.js` | 色板、OKLab 插值、WebGL 着色器、时间逻辑、WE 属性对接 |
+| `main.js` | 色板、OKLab 插值、WebGL 着色器、上下文丢失恢复、时间逻辑、WE 属性对接 |
 | `preview.jpg` | WE 库里显示的预览图 |
-| `deploy.cmd` | 一键把本目录同步到 WE 的 myprojects（不会被拷进目标目录） |
+| `deploy.cmd` | 一键把本目录同步到 WE 的 myprojects（自动探测 Steam 路径，不会被拷进目标目录） |
 
 ## 在 Wallpaper Engine 里用
 
 项目文件夹放在 `Wallpaper Engine/projects/myprojects/mistfield/`，WE 的「已安装」列表里就能看到 **Mistfield 雾域**。没有出现的话重启一下 WE。
 
-改完代码后，直接运行本目录的 `deploy.cmd` 即可同步过去（WE 装在别处就改脚本开头的 `WE_PROJECTS`），然后在 WE 里重新选择一下这张壁纸或重启 WE 生效。
+改完代码后，直接运行本目录的 `deploy.cmd` 即可同步过去（脚本会自动读取 Steam 注册表路径，也可通过环境变量 `WE_PROJECTS` 覆盖），然后在 WE 里重新选择一下这张壁纸或重启 WE 生效。
 
 在 WE 的壁纸设置（属性）里能调：
 
 | 属性 | 默认 | 作用 |
 | --- | --- | --- |
 | 时间模式 | 跟随系统时间 | `手动时间` 时锁定在下面那个时刻 |
-| 手动时间（0–24 时） | 12 | 拨到几点就是几点的色场 |
-| 昼夜流速（倍率） | 1 | 2 = 一天 12 小时过完，方便看完整循环 |
+| 手动时间（0–24 时） | 12 | 支持 0.1h 小数精调，拨到几点就是几点的色场 |
+| 昼夜流速（倍率） | 1 | 支持 0.05× 小数精调（仅跟随系统时间模式生效） |
 | 色光漂移速度 | 40 | 0 = 完全静止 |
 | 色光扩散 | 100 | 数值越大，色光越柔、越糊 |
 | 颗粒 | 12 | 0 = 关掉 |
+| 动态颗粒 | 开启 | 关闭后颗粒静止（保留防色带抖动），配合漂移=0 可降到 1fps 省电 |
 | 暗角 | 22 | 0 = 关掉 |
 | 亮度 / 饱和度 | 100 | 整体微调 |
 
 ## 在浏览器里开发 / 预览
 
-直接用浏览器打开 `index.html` 即可：右下角会浮出一个调节面板（H 键隐藏/显示），可以拖时间轴、点「深夜 / 日出 / 正午 / 黄昏 / 入夜」快捷时段。这个面板一旦检测到 Wallpaper Engine 下发了属性就会自动隐藏，桌面上不会出现。
+直接用浏览器打开 `index.html` 即可：约 250ms 后（确认非 Wallpaper Engine 环境）右下角会浮出一个调节面板（H 键隐藏/显示），可以拖时间轴、点「深夜 / 日出 / 正午 / 黄昏 / 入夜」快捷时段、开关动态颗粒。这个面板一旦检测到 Wallpaper Engine 下发了属性就会立即隐藏，桌面上不会出现或闪烁。
 
-URL 参数方便截图：`index.html?t=6.6&panel=0&grain=10`；再加 `still=1` 可只画几帧就停止（给无头截图 / 重出 `preview.jpg` 用）。
+URL 参数方便截图：`index.html?t=6.6&panel=0&grain=10&grainmotion=0`；再加 `still=1` 可只画几帧就停止（给无头截图 / 重出 `preview.jpg` 用）。
 
 ## 改色板
 
 `main.js` 顶部的 `KEYS` 就是昼夜色板：每个关键帧一个小数小时 + 5 个十六进制颜色（从环境暗色到高光色）。改完运行 `deploy.cmd` 同步，再在 WE 里重新选择/刷新壁纸即可生效。
 
-## 性能
+## 性能与稳定性
 
 - 着色器只在最长边 1600px 的内部画布上渲染（低频渐变放大后看不出差别），4K 屏也只占一小块 GPU。
 - 帧率默认限制在 12fps（画面变化是分钟级的，只有颗粒每秒变 6 次）；WE 的全局 FPS 设置比 12 更低时跟随它。
+- 关闭「动态颗粒」（或颗粒为 0）且「漂移」为 0、色彩过渡已收敛时，会自动降到 1fps 省电。
+- 监听 `webglcontextlost` / `webglcontextrestored`，休眠唤醒或显卡驱动重置后可自动恢复。
 - 时间直接由 `Date.now()` 推导，rAF 被节流或系统休眠后回来不会走慢；WE 暂停（`setPaused`）或页面不可见时渲染循环完全停止。
-- 没开 WebGL 时退回 CSS 渐变，不会黑屏。
+- 没开 WebGL 时退回 CSS 渐变，改用 1 秒 `setInterval` 低频更新，不会黑屏或空转 rAF。
 
 ## 适合配它的（可选后续）
 
@@ -63,9 +66,9 @@ URL 参数方便截图：`index.html?t=6.6&panel=0&grain=10`；再加 `still=1` 
 
 ## 配套：任务栏强调色跟着变
 
-Wallpaper Engine 只管桌面，任务栏颜色由 Windows 自己画，不会跟着壁纸变。需要的话可以用同目录的配套工具，让 Windows 的强调色按同一套昼夜节奏走：
+Wallpaper Engine 只管桌面，任务栏颜色由 Windows 自己画，不会跟着壁纸变。需要的话可以用同仓库的配套工具，让 Windows 的强调色按同一套昼夜节奏走：
 
-- 源码：`../mistfield-accent/`（`accent_sync.py` + `README.md`）
-- 安装：`py ../mistfield-accent/accent_sync.py --install`（备份当前强调色、写开机启动项、立即启动）
+- 源码：[`../accent-sync/`](../accent-sync/)（`accent_sync.py` + `README.md`）
+- 安装：`py ../accent-sync/accent_sync.py --install`（备份当前强调色、写开机启动项、立即启动）
 - 它只认「Mistfield 是当前壁纸」时才改色；你手动换别的壁纸，强调色不会被顶掉
-- 卸载：`py ../mistfield-accent/accent_sync.py --uninstall`（停常驻并恢复最初备份的强调色）
+- 卸载：`py ../accent-sync/accent_sync.py --uninstall`（停常驻并恢复最初备份的强调色）

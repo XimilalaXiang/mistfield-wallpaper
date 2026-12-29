@@ -11,7 +11,8 @@ Mistfield 雾域 · 任务栏强调色同步
   WM_SETTINGCHANGE，任务栏会立即跟着变色。
 
 只在检测到 Mistfield 壁纸是当前壁纸时才改色：读 Wallpaper Engine 的 config.json，
-确认任一显示器选中的壁纸里含有 mistfield，否则不做任何改动（你手动换的强调色不会被动）。
+仅检查当前各显示器 selectedwallpapers 中的 file 是否含有 mistfield（不扫历史记录），
+否则不做任何改动（你手动换的强调色不会被动）。
 
 用法：
   accent_sync.py --once              按当前时间应用一次
@@ -22,11 +23,13 @@ Mistfield 雾域 · 任务栏强调色同步
   accent_sync.py --status            查看状态（当前强调色 / 是否同步中 / 启动项）
 """
 
+import argparse
 import ctypes
 import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 import winreg
@@ -43,6 +46,22 @@ DEFAULT_WE_CONFIG = r"D:\Download\steamapps\common\wallpaper_engine\config.json"
 
 DEFAULT_INTERVAL = 20          # 常驻检查间隔（秒）
 MIN_APPLY_GAP = 25             # 两次实际写注册表的最小间隔，避免刷得太勤
+
+DWM_VALUE_NAMES = (
+    "AccentColor",
+    "ColorizationColor",
+    "ColorizationAfterglow",
+    "AccentColorInactive",
+)
+
+ACCENT_DWORD_NAMES = (
+    "AccentColorMenu",
+    "StartColorMenu",
+)
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
+ERROR_ALREADY_EXISTS = 183
 
 # 强调色关键帧（小时 → 强调色），与壁纸 KEYS 的小时一一对应，调色按画面氛围手挑：
 # 深夜墨蓝 → 日出灰紫 → 正午清蓝 → 午后暖灰 → 黄昏陶土 → 入夜紫。
@@ -66,8 +85,108 @@ RUN_ENTRY = "MistfieldAccentSync"
 
 
 # --------------------------------------------------------------------------- #
+# 工具函数：JSON 原子读写 / 自动发现 WE 配置 / 进程存活检测
+# --------------------------------------------------------------------------- #
+def _load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _save_json_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def find_we_config():
+    """自动探测 Wallpaper Engine 的 config.json，失败时回退到 DEFAULT_WE_CONFIG。"""
+    # 1. 注册表直接记录的安装目录
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\WallpaperEngine") as k:
+            install_dir, _ = winreg.QueryValueEx(k, "installDirectory")
+            if isinstance(install_dir, str) and install_dir:
+                cand = os.path.join(install_dir, "config.json")
+                if os.path.isfile(cand):
+                    return cand
+    except OSError:
+        pass
+
+    # 2. 通过 Steam 安装目录和 libraryfolders.vdf 枚举所有库
+    steam_roots = []
+    for root, subkey, val_name in (
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+    ):
+        try:
+            with winreg.OpenKey(root, subkey) as k:
+                steam_path, _ = winreg.QueryValueEx(k, val_name)
+                if isinstance(steam_path, str) and steam_path:
+                    norm = os.path.normpath(steam_path)
+                    if norm not in steam_roots:
+                        steam_roots.append(norm)
+        except OSError:
+            pass
+
+    libs = []
+    seen = set()
+    for sr in steam_roots:
+        key = sr.lower()
+        if key not in seen:
+            seen.add(key)
+            libs.append(sr)
+        vdf = os.path.join(sr, "steamapps", "libraryfolders.vdf")
+        try:
+            with open(vdf, encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+            for raw_lib in re.findall(r'"path"\s+"([^"]+)"', text):
+                lib = os.path.normpath(raw_lib.replace("\\\\", "\\"))
+                lkey = lib.lower()
+                if lkey not in seen:
+                    seen.add(lkey)
+                    libs.append(lib)
+        except OSError:
+            pass
+
+    for lib in libs:
+        cand = os.path.join(lib, "steamapps", "common", "wallpaper_engine", "config.json")
+        if os.path.isfile(cand):
+            return cand
+
+    # 3. 兜底默认值
+    return DEFAULT_WE_CONFIG
+
+
+def is_pid_running(pid):
+    """检查指定 PID 的进程是否仍在运行。"""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        exit_code = ctypes.c_ulong(0)
+        if k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return exit_code.value == STILL_ACTIVE
+        return False
+    finally:
+        k32.CloseHandle(handle)
+
+
+# --------------------------------------------------------------------------- #
 # 颜色数学
 # --------------------------------------------------------------------------- #
+def _cbrt(x):
+    """兼容 Python 3.8+ 的立方根。"""
+    return math.copysign(abs(x) ** (1.0 / 3.0), x)
+
+
 def srgb_to_linear(c):
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
@@ -89,7 +208,7 @@ def linear_to_oklab(r, g, b):
     l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
     m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
     s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
-    l_, m_, s_ = math.cbrt(l), math.cbrt(m), math.cbrt(s)
+    l_, m_, s_ = _cbrt(l), _cbrt(m), _cbrt(s)
     return (
         0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
         1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
@@ -139,25 +258,51 @@ def accent_for_hour(hour):
 # 注册表读写
 # --------------------------------------------------------------------------- #
 def accent_palette_bytes(rgb):
-    """近似 Windows 的 AccentPalette：8 个 RGBA 深浅色，由强调色派生。"""
+    """按 Windows 规范生成 8 阶 RGBA 色板：Light3/2/1 → Base → Dark1/2/3 → DarkAccent。"""
     r, g, b = rgb
-    factors = (0.45, 0.55, 0.66, 0.78, 0.88, 0.94, 1.0, 0.72)
+    colors = []
+    # Light3 / Light2 / Light1：向白色混合
+    for w in (0.55, 0.35, 0.18):
+        colors.append((r + (255 - r) * w, g + (255 - g) * w, b + (255 - b) * w))
+    # Base
+    colors.append((r, g, b))
+    # Dark1 / Dark2 / Dark3
+    for f in (0.80, 0.62, 0.45):
+        colors.append((r * f, g * f, b * f))
+    # 第 8 槽辅助色
+    colors.append((r * 0.72, g * 0.72, b * 0.72))
+
     out = bytearray()
-    for f in factors:
-        out += bytes((_clamp(int(round(c * f)), 0, 255) for c in (r, g, b))) + b"\xff"
+    for cr, cg, cb in colors:
+        out += bytes((_clamp(int(round(c)), 0, 255) for c in (cr, cg, cb))) + b"\xff"
     return bytes(out)
 
 
 def read_accent():
     out = {}
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, DWM_KEY) as k:
-        for name in ("AccentColor", "ColorizationColor", "ColorizationAfterglow",
-                     "AccentColorInactive"):
+        for name in DWM_VALUE_NAMES:
             try:
                 v, _ = winreg.QueryValueEx(k, name)
                 out[name] = int(v)
             except FileNotFoundError:
                 pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ACCENT_KEY) as k:
+            for name in ACCENT_DWORD_NAMES:
+                try:
+                    v, _ = winreg.QueryValueEx(k, name)
+                    out[name] = int(v)
+                except FileNotFoundError:
+                    pass
+            try:
+                pal, _ = winreg.QueryValueEx(k, "AccentPalette")
+                if isinstance(pal, (bytes, bytearray)):
+                    out["AccentPaletteHex"] = bytes(pal).hex()
+            except FileNotFoundError:
+                pass
+    except FileNotFoundError:
+        pass
     return out
 
 
@@ -192,12 +337,50 @@ def broadcast():
 
 
 def restore_accent(snapshot):
-    for name, value in snapshot.items():
+    if not isinstance(snapshot, dict):
+        return
+    # 1. 恢复 DWM 键
+    for name in DWM_VALUE_NAMES:
+        if name not in snapshot:
+            continue
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, DWM_KEY, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, value & 0xFFFFFFFF)
+                winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(snapshot[name]) & 0xFFFFFFFF)
         except OSError as e:
             print("restore %s failed: %s" % (name, e))
+
+    # 2. 恢复 Explorer\Accent 键（兼容旧版只有 4 个 DWM 键的备份文件）
+    base_abgr = snapshot.get("AccentColor")
+    accent_dwords = {}
+    for name in ACCENT_DWORD_NAMES:
+        if name in snapshot:
+            accent_dwords[name] = int(snapshot[name]) & 0xFFFFFFFF
+        elif base_abgr is not None:
+            accent_dwords[name] = int(base_abgr) & 0xFFFFFFFF
+
+    pal_bytes = None
+    if isinstance(snapshot.get("AccentPaletteHex"), str):
+        try:
+            pal_bytes = bytes.fromhex(snapshot["AccentPaletteHex"])
+        except ValueError:
+            pal_bytes = None
+    elif base_abgr is not None:
+        abgr = int(base_abgr) & 0xFFFFFFFF
+        r = abgr & 0xFF
+        g = (abgr >> 8) & 0xFF
+        b = (abgr >> 16) & 0xFF
+        pal_bytes = accent_palette_bytes((r, g, b))
+
+    if accent_dwords or pal_bytes is not None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ACCENT_KEY, 0, winreg.KEY_SET_VALUE) as k:
+                for name, val in accent_dwords.items():
+                    winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, val)
+                if pal_bytes is not None:
+                    winreg.SetValueEx(k, "AccentPalette", 0, winreg.REG_BINARY, pal_bytes)
+        except OSError as e:
+            print("restore Explorer\\Accent failed: %s" % (e,))
+
     broadcast()
 
 
@@ -210,66 +393,100 @@ def current_hour():
 # 状态 / 互斥
 # --------------------------------------------------------------------------- #
 def load_state():
-    try:
-        return json.load(open(STATE_FILE, encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    data = _load_json(STATE_FILE, {})
+    return data if isinstance(data, dict) else {}
 
 
 def save_state(st):
-    json.dump(st, open(STATE_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    _save_json_atomic(STATE_FILE, st)
 
 
 class Mutex:
     def __init__(self, name):
         self.name = name
         self.handle = None
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     def acquire(self):
-        self.handle = ctypes.windll.kernel32.CreateMutexW(None, False, self.name)
-        if self.handle and ctypes.windll.kernel32.GetLastError() == 183:  # 已存在
+        self.handle = self._k32.CreateMutexW(None, False, self.name)
+        err = ctypes.get_last_error()
+        if not self.handle:
+            return False
+        if err == ERROR_ALREADY_EXISTS:
+            self._k32.CloseHandle(self.handle)
+            self.handle = None
             return False
         return True
 
     def release(self):
         if self.handle:
-            ctypes.windll.kernel32.ReleaseMutex(self.handle)
-            ctypes.windll.kernel32.CloseHandle(self.handle)
+            self._k32.ReleaseMutex(self.handle)
+            self._k32.CloseHandle(self.handle)
+            self.handle = None
 
 
 # --------------------------------------------------------------------------- #
 # 壁纸是否在用
 # --------------------------------------------------------------------------- #
-def mistfield_active(we_config=DEFAULT_WE_CONFIG):
-    """读 Wallpaper Engine 的 config.json，判断任一显示器是否正用 Mistfield。"""
-    try:
-        cfg = json.load(open(we_config, encoding="utf-8"))
-    except (OSError, ValueError):
-        return None  # 读不到，无法判断
-    hit = []
-    stack = [cfg]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if isinstance(v, str) and "mistfield" in v.lower():
-                    hit.append(v)
-                else:
-                    stack.append(v)
-        elif isinstance(node, list):
-            stack.extend(node)
-    return bool(hit), (hit[0] if hit else "")
+def mistfield_active(we_config=None):
+    """读 Wallpaper Engine 的 config.json，仅检查当前各显示器选中的壁纸是否含 mistfield。
+
+    返回 (active, detail)：
+      - (True, file_path)  当前有显示器正在使用 Mistfield
+      - (False, "")        成功读到 selectedwallpapers，但均不是 Mistfield
+      - (None, "")         配置文件不可读 / 解析失败 / 无 selectedwallpapers 结构
+    """
+    path = we_config or find_we_config()
+    if not path:
+        return None, ""
+    cfg = _load_json(path, None)
+    if not isinstance(cfg, dict):
+        return None, ""
+
+    saw_selected = False
+    for user_key, user_cfg in cfg.items():
+        if str(user_key).startswith("?") or not isinstance(user_cfg, dict):
+            continue
+        general = user_cfg.get("general")
+        if not isinstance(general, dict):
+            continue
+        wp_cfg = general.get("wallpaperconfig")
+        if not isinstance(wp_cfg, dict):
+            continue
+        selected = wp_cfg.get("selectedwallpapers")
+        if not isinstance(selected, dict):
+            continue
+        saw_selected = True
+        for mon_cfg in selected.values():
+            if not isinstance(mon_cfg, dict):
+                continue
+            fp = mon_cfg.get("file")
+            if isinstance(fp, str) and "mistfield" in fp.lower():
+                return True, fp
+            playlist = mon_cfg.get("playlist")
+            if isinstance(playlist, dict):
+                items = playlist.get("items")
+                idx = playlist.get("index")
+                if isinstance(items, list) and isinstance(idx, int) and 0 <= idx < len(items):
+                    cur = items[idx]
+                    if isinstance(cur, str) and "mistfield" in cur.lower():
+                        return True, cur
+
+    if saw_selected:
+        return False, ""
+    return None, ""
 
 
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
-def do_apply(force=False, hour=None, we_config=DEFAULT_WE_CONFIG, quiet=False):
+def do_apply(force=False, hour=None, we_config=None, quiet=False):
+    we_config = we_config or find_we_config()
     h = current_hour() if hour is None else hour
     rgb = accent_for_hour(h)
     st = load_state()
     last = tuple(st.get("last_applied_rgb", []))
-    active = mistfield_active(we_config)
+    active, _ = mistfield_active(we_config)
     now = time.time()
     gap_ok = (now - st.get("last_apply_ts", 0)) >= MIN_APPLY_GAP
     changed = last != tuple(int(round(c)) for c in rgb)
@@ -292,8 +509,9 @@ def do_apply(force=False, hour=None, we_config=DEFAULT_WE_CONFIG, quiet=False):
     return True
 
 
-def run_loop(we_config=DEFAULT_WE_CONFIG, quiet=False):
-    print("[mistfield-accent] running, interval=%ds" % DEFAULT_INTERVAL)
+def run_loop(we_config=None, quiet=False):
+    we_config = we_config or find_we_config()
+    print("[mistfield-accent] running, interval=%ds, config=%s" % (DEFAULT_INTERVAL, we_config))
     try:
         while True:
             try:
@@ -305,8 +523,10 @@ def run_loop(we_config=DEFAULT_WE_CONFIG, quiet=False):
         print("[mistfield-accent] stopped by user")
 
 
-def run_entry(we_config):
-    if not Mutex("MistfieldAccentSyncMutex").acquire():
+def run_entry(we_config=None):
+    we_config = we_config or find_we_config()
+    mutex = Mutex("MistfieldAccentSyncMutex")
+    if not mutex.acquire():
         print("already running; exit")
         return 1
     rc = 0
@@ -314,7 +534,7 @@ def run_entry(we_config):
         if not os.path.exists(BACKUP_FILE):
             snap = read_accent()
             if snap:
-                json.dump(snap, open(BACKUP_FILE, "w", encoding="utf-8"), indent=1)
+                _save_json_atomic(BACKUP_FILE, snap)
                 print("backed up original accent: %s" % snap)
         st = load_state()
         st["pid"] = os.getpid()
@@ -323,13 +543,17 @@ def run_entry(we_config):
     except KeyboardInterrupt:
         print("[mistfield-accent] stopped by user")
     finally:
-        # 常驻退出时自动恢复最初备份的强调色，不把用户的强调色留在变色状态
-        if os.path.exists(BACKUP_FILE):
-            try:
-                restore_accent(json.load(open(BACKUP_FILE, encoding="utf-8")))
-                print("restored original accent")
-            except Exception as e:
-                print("restore failed: %r" % (e,))
+        try:
+            # 常驻退出时自动恢复最初备份的强调色，不把用户的强调色留在变色状态
+            if os.path.exists(BACKUP_FILE):
+                snap = _load_json(BACKUP_FILE, None)
+                if snap:
+                    restore_accent(snap)
+                    print("restored original accent")
+        except Exception as e:
+            print("restore failed: %r" % (e,))
+        finally:
+            mutex.release()
     return rc
 
 
@@ -339,11 +563,12 @@ def pythonw_path():
     return candidate if os.path.exists(candidate) else "pythonw.exe"
 
 
-def install(we_config=DEFAULT_WE_CONFIG):
+def install(we_config=None):
+    we_config = we_config or find_we_config()
     if not os.path.exists(BACKUP_FILE):
         snap = read_accent()
         if snap:
-            json.dump(snap, open(BACKUP_FILE, "w", encoding="utf-8"), indent=1)
+            _save_json_atomic(BACKUP_FILE, snap)
             print("backed up original accent: %s" % snap)
     if not os.path.exists(STATE_FILE):
         save_state({})
@@ -353,14 +578,12 @@ def install(we_config=DEFAULT_WE_CONFIG):
                           '"%s" "%s" --run --we-config "%s"' % (pyw, SELF, we_config))
     print("Run entry written: %s (via %s)" % (RUN_ENTRY, pyw))
     # 立即启动常驻（已运行则互斥会直接退出，无副作用）
-    import subprocess
     subprocess.Popen([pyw, SELF, "--run", "--we-config", we_config])
     print("started")
     return 0
 
 
 def uninstall():
-    import subprocess
     st = load_state()
     pid = st.get("pid")
     if pid:
@@ -372,8 +595,10 @@ def uninstall():
                     " ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
                    capture_output=True)
     if os.path.exists(BACKUP_FILE):
-        restore_accent(json.load(open(BACKUP_FILE, encoding="utf-8")))
-        print("accent restored")
+        snap = _load_json(BACKUP_FILE, None)
+        if snap:
+            restore_accent(snap)
+            print("accent restored")
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
             winreg.DeleteValue(k, RUN_ENTRY)
@@ -383,7 +608,8 @@ def uninstall():
     return 0
 
 
-def status():
+def status(we_config=None):
+    we_config = we_config or find_we_config()
     snap = read_accent()
     abgr = snap.get("AccentColor")
     rgb = "n/a"
@@ -392,11 +618,18 @@ def status():
         if a == 0xFF:
             rgb = rgb_to_hex((r, g, b))
     st = load_state()
-    active, detail = mistfield_active()
+    last_rgb = st.get("last_applied_rgb")
+    last_rgb_str = rgb_to_hex(tuple(last_rgb)) if isinstance(last_rgb, list) and len(last_rgb) == 3 else "n/a"
+    pid = st.get("pid")
+    alive = is_pid_running(pid)
+    active, detail = mistfield_active(we_config)
+    active_str = "未知 (无法读取 config.json)" if active is None else str(active)
     print("当前强调色      : %s  (%s)" % (rgb, snap))
     print("上次同步时刻    : %s" % st.get("last_applied_hour"))
-    print("上次同步颜色    : %s" % rgb_to_hex(tuple(st.get("last_applied_rgb", [0, 0, 0]))))
-    print("Mistfield 壁纸  : %s  %s" % (active, detail or ""))
+    print("上次同步颜色    : %s" % last_rgb_str)
+    print("常驻进程        : %s (PID=%s)" % ("运行中" if alive else "未运行", pid))
+    print("WE 配置文件     : %s" % we_config)
+    print("Mistfield 壁纸  : %s  %s" % (active_str, detail or ""))
     print("启动项          : %s" % ("已注册" if RUN_ENTRY in _run_names() else "未注册"))
     return 0
 
@@ -418,32 +651,34 @@ def _run_names():
         return []
 
 
-def main():
-    args = sys.argv[1:]
-    we_config = DEFAULT_WE_CONFIG
-    if "--we-config" in args:
-        i = args.index("--we-config")
-        we_config = args[i + 1]
-        del args[i:i + 2]
-    hour = None
-    if "--hour" in args:
-        i = args.index("--hour")
-        hour = float(args[i + 1])
-        del args[i:i + 2]
-    cmd = args[0] if args else "--run"
-    if cmd == "--once":
-        do_apply(force=True, hour=hour, we_config=we_config)
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Mistfield 雾域 · Windows 任务栏强调色随昼夜时间同步工具"
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="按当前或指定时间应用一次")
+    mode.add_argument("--run", action="store_true", help="常驻循环运行（默认模式）")
+    mode.add_argument("--install", action="store_true", help="备份当前强调色 + 写开机启动项 + 立即启动")
+    mode.add_argument("--uninstall", action="store_true", help="结束常驻进程 + 恢复备份的强调色 + 删除启动项")
+    mode.add_argument("--status", action="store_true", help="查看当前强调色 / 进程 / 启动项状态")
+    parser.add_argument("--hour", type=float, default=None, help="指定时刻（0..24，配合 --once 预览用）")
+    parser.add_argument("--we-config", dest="we_config", default=None, help="Wallpaper Engine config.json 路径")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    we_config = args.we_config or find_we_config()
+    if args.once:
+        do_apply(force=True, hour=args.hour, we_config=we_config)
         return 0
-    if cmd == "--run":
-        return run_entry(we_config)
-    if cmd == "--install":
+    if args.install:
         return install(we_config)
-    if cmd == "--uninstall":
+    if args.uninstall:
         return uninstall()
-    if cmd == "--status":
-        return status()
-    print(__doc__)
-    return 1
+    if args.status:
+        return status(we_config)
+    return run_entry(we_config)
 
 
 if __name__ == "__main__":
