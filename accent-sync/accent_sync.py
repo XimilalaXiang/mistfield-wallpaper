@@ -577,8 +577,13 @@ def install(we_config=None):
         winreg.SetValueEx(k, RUN_ENTRY, 0, winreg.REG_SZ,
                           '"%s" "%s" --run --we-config "%s"' % (pyw, SELF, we_config))
     print("Run entry written: %s (via %s)" % (RUN_ENTRY, pyw))
-    # 立即启动常驻（已运行则互斥会直接退出，无副作用）
-    subprocess.Popen([pyw, SELF, "--run", "--we-config", we_config])
+    # 立即启动常驻（脱离父会话；已运行则互斥会直接退出，无副作用）
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        [pyw, SELF, "--run", "--we-config", we_config],
+        creationflags=flags,
+        close_fds=True,
+    )
     print("started")
     return 0
 
