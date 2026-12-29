@@ -1,0 +1,95 @@
+{
+  "title": "Mistfield 雾域",
+  "description": "低饱和冷灰调的柔光色场，色彩随真实时间在 24 小时里缓缓流动。",
+  "type": "web",
+  "file": "index.html",
+  "preview": "preview.jpg",
+  "general": {
+    "supportsaudioprocessing": false,
+    "properties": {
+      "timemode": {
+        "order": 0,
+        "text": "时间模式",
+        "type": "combo",
+        "value": "auto",
+        "options": [
+          { "value": "auto", "label": "跟随系统时间" },
+          { "value": "manual", "label": "手动时间" }
+        ]
+      },
+      "manualhour": {
+        "order": 1,
+        "text": "手动时间（0–24 时）",
+        "type": "slider",
+        "min": 0,
+        "max": 24,
+        "editable": true,
+        "value": 12,
+        "condition": "timemode.value === 'manual'"
+      },
+      "speed": {
+        "order": 2,
+        "text": "昼夜流速（倍率）",
+        "type": "slider",
+        "min": 0.25,
+        "max": 4,
+        "editable": true,
+        "value": 1
+      },
+      "drift": {
+        "order": 3,
+        "text": "色光漂移速度",
+        "type": "slider",
+        "min": 0,
+        "max": 100,
+        "editable": true,
+        "value": 40
+      },
+      "softness": {
+        "order": 4,
+        "text": "色光扩散",
+        "type": "slider",
+        "min": 60,
+        "max": 160,
+        "editable": true,
+        "value": 100
+      },
+      "grain": {
+        "order": 5,
+        "text": "颗粒",
+        "type": "slider",
+        "min": 0,
+        "max": 100,
+        "editable": true,
+        "value": 12
+      },
+      "vignette": {
+        "order": 6,
+        "text": "暗角",
+        "type": "slider",
+        "min": 0,
+        "max": 100,
+        "editable": true,
+        "value": 22
+      },
+      "brightness": {
+        "order": 7,
+        "text": "亮度",
+        "type": "slider",
+        "min": 50,
+        "max": 150,
+        "editable": true,
+        "value": 100
+      },
+      "saturation": {
+        "order": 8,
+        "text": "饱和度",
+        "type": "slider",
+        "min": 0,
+        "max": 150,
+        "editable": true,
+        "value": 100
+      }
+    }
+  }
+}

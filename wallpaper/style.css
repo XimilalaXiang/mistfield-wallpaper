@@ -1,0 +1,137 @@
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #1a2230;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: block;
+}
+
+body.no-webgl {
+  background: linear-gradient(160deg, #c2d2e0 0%, #9fb2c5 55%, #1e2a3e 100%);
+}
+
+/* ---------- dev panel (browser only) ---------- */
+.panel {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: 272px;
+  padding: 14px 14px 10px;
+  box-sizing: border-box;
+  border-radius: 16px;
+  background: rgba(18, 22, 32, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  color: #e9eef6;
+  font: 12px/1.4 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  user-select: none;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+body.hide-panel .panel {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+}
+
+.panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.panel-title {
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+
+.panel-title em {
+  font-style: normal;
+  font-weight: 400;
+  opacity: 0.55;
+  margin-left: 4px;
+  letter-spacing: 0.02em;
+}
+
+#panel-hide {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+#panel-hide:hover { opacity: 1; }
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.chips button {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.chips button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.rows { display: flex; flex-direction: column; gap: 7px; }
+
+.row {
+  display: grid;
+  grid-template-columns: 44px 1fr 38px;
+  align-items: center;
+  gap: 8px;
+}
+
+.row > span { opacity: 0.72; }
+
+.row > output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.6;
+}
+
+.row input[type="range"] {
+  width: 100%;
+  height: 14px;
+  margin: 0;
+  accent-color: #b7cde4;
+  cursor: pointer;
+}
+
+.hint {
+  margin: 10px 0 2px;
+  font-size: 10.5px;
+  opacity: 0.4;
+}
