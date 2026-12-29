@@ -278,6 +278,17 @@ def accent_palette_bytes(rgb):
     return bytes(out)
 
 
+def current_registry_rgb():
+    """读取 HKCU\\Software\\Microsoft\\Windows\\DWM\\AccentColor 并解包为 (r, g, b)。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, DWM_KEY) as k:
+            abgr, _ = winreg.QueryValueEx(k, "AccentColor")
+            abgr = int(abgr) & 0xFFFFFFFF
+            return (abgr & 0xFF, (abgr >> 8) & 0xFF, (abgr >> 16) & 0xFF)
+    except OSError:
+        return None
+
+
 def read_accent():
     out = {}
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, DWM_KEY) as k:
@@ -480,27 +491,29 @@ def mistfield_active(we_config=None):
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
-def do_apply(force=False, hour=None, we_config=None, quiet=False):
+def do_apply(force=False, hour=None, we_config=None, quiet=False, ignore_gap=False):
     we_config = we_config or find_we_config()
     h = current_hour() if hour is None else hour
     rgb = accent_for_hour(h)
+    target_rgb = tuple(int(round(c)) for c in rgb)
     st = load_state()
     last = tuple(st.get("last_applied_rgb", []))
     active, _ = mistfield_active(we_config)
+    if active is False and not force:
+        if not quiet:
+            print("skip  壁纸不是 Mistfield（当前强调色不动）")
+        return False
+    reg_rgb = current_registry_rgb()
+    changed = (reg_rgb != target_rgb) if reg_rgb is not None else (last != target_rgb)
     now = time.time()
-    gap_ok = (now - st.get("last_apply_ts", 0)) >= MIN_APPLY_GAP
-    changed = last != tuple(int(round(c)) for c in rgb)
+    gap_ok = ignore_gap or (now - st.get("last_apply_ts", 0)) >= MIN_APPLY_GAP
     if not force and (not changed or not gap_ok):
         if not quiet:
             print("skip  %.1fh -> %s (%s)" % (h, rgb_to_hex(rgb),
                                                 "same" if not changed else "too fast"))
         return False
-    if active is False and not force:
-        if not quiet:
-            print("skip  壁纸不是 Mistfield（当前强调色不动）")
-        return False
     apply_accent(rgb)
-    st["last_applied_rgb"] = [int(round(c)) for c in rgb]
+    st["last_applied_rgb"] = list(target_rgb)
     st["last_apply_ts"] = now
     st["last_applied_hour"] = h
     save_state(st)
@@ -512,12 +525,14 @@ def do_apply(force=False, hour=None, we_config=None, quiet=False):
 def run_loop(we_config=None, quiet=False):
     we_config = we_config or find_we_config()
     print("[mistfield-accent] running, interval=%ds, config=%s" % (DEFAULT_INTERVAL, we_config))
+    first_pass = True
     try:
         while True:
             try:
-                do_apply(quiet=quiet, we_config=we_config)
+                do_apply(quiet=quiet, we_config=we_config, ignore_gap=first_pass)
             except Exception as e:  # 别因为一次异常就停
                 print("[mistfield-accent] error: %r" % (e,))
+            first_pass = False
             time.sleep(DEFAULT_INTERVAL)
     except KeyboardInterrupt:
         print("[mistfield-accent] stopped by user")
