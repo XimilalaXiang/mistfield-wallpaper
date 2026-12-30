@@ -49,7 +49,7 @@ py accent-sync/accent_sync.py --uninstall          # 停掉常驻 + 恢复最初
 
 若 Wallpaper Engine 装在自定义位置且自动探测未命中，可追加 `--we-config "路径\config.json"`。
 
-装好后会写进 `HKCU\...\Run` 的启动项（`MistfieldAccentSync`），开机自动启动常驻，每 20 秒检查一次；颜色只在与上次不同时写入，且两次写入之间至少隔 25 秒，不会刷注册表。
+装好后会写进 `HKCU\...\Run` 的启动项（`MistfieldAccentSync`），开机自动启动常驻，每 60 秒检查一次；仅当目标强调色与当前色欧氏距离 ≥ 8 且距上次写入已满 10 分钟时才写注册表并广播，避免高频触发系统主题重载。
 
 ## 它什么时候才动手
 

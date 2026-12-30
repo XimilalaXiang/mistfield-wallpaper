@@ -17,7 +17,7 @@ Mistfield 雾域 · 任务栏强调色同步
 用法：
   accent_sync.py --once              按当前时间应用一次
   accent_sync.py --once --hour 6.6   按指定时刻应用一次（预览用，不影响常驻）
-  accent_sync.py --run               常驻循环，每 20 秒检查一次（配合启动项/计划任务）
+  accent_sync.py --run               常驻循环，每 60 秒检查一次（配合启动项/计划任务）
   accent_sync.py --install           备份当前强调色 + 写开机启动项 + 立即启动
   accent_sync.py --uninstall         结束常驻进程 + 恢复最初备份的强调色 + 删除启动项
   accent_sync.py --status            查看状态（当前强调色 / 是否同步中 / 启动项）
@@ -44,8 +44,9 @@ ACCENT_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULT_WE_CONFIG = r"D:\Download\steamapps\common\wallpaper_engine\config.json"
 
-DEFAULT_INTERVAL = 20          # 常驻检查间隔（秒）
-MIN_APPLY_GAP = 25             # 两次实际写注册表的最小间隔，避免刷得太勤
+DEFAULT_INTERVAL = 60          # 常驻检查间隔（秒）
+MIN_APPLY_GAP = 600            # 两次实际写注册表+广播的最小间隔（10 分钟），避免高频主题重载
+MIN_COLOR_DELTA = 8.0          # RGB 欧氏距离阈值，小于此值不广播（肉眼几乎无感）
 
 DWM_VALUE_NAMES = (
     "AccentColor",
@@ -491,6 +492,10 @@ def mistfield_active(we_config=None):
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
+def _rgb_dist(a, b):
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
 def do_apply(force=False, hour=None, we_config=None, quiet=False, ignore_gap=False):
     we_config = we_config or find_we_config()
     h = current_hour() if hour is None else hour
@@ -504,13 +509,18 @@ def do_apply(force=False, hour=None, we_config=None, quiet=False, ignore_gap=Fal
             print("skip  壁纸不是 Mistfield（当前强调色不动）")
         return False
     reg_rgb = current_registry_rgb()
-    changed = (reg_rgb != target_rgb) if reg_rgb is not None else (last != target_rgb)
+    ref_rgb = reg_rgb if reg_rgb is not None else (last if len(last) == 3 else None)
+    if ref_rgb is None:
+        changed = True
+    else:
+        threshold = 1.0 if ignore_gap else MIN_COLOR_DELTA
+        changed = _rgb_dist(ref_rgb, target_rgb) >= threshold
     now = time.time()
     gap_ok = ignore_gap or (now - st.get("last_apply_ts", 0)) >= MIN_APPLY_GAP
     if not force and (not changed or not gap_ok):
         if not quiet:
             print("skip  %.1fh -> %s (%s)" % (h, rgb_to_hex(rgb),
-                                                "same" if not changed else "too fast"))
+                                                "delta<%.0f" % MIN_COLOR_DELTA if not changed else "too fast"))
         return False
     apply_accent(rgb)
     st["last_applied_rgb"] = list(target_rgb)
